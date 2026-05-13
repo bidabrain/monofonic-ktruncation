@@ -61,8 +61,10 @@ Given `GridRes=256` and `GridRes_out=128` (ratio = 2):
      `FourierInterpolateCopyTo` and IFFTed to give real-space displacements
      for the 128^3 boundary-particle lattice.
 
-3. A k-truncated `wnoise_lo` (with the `1/ratio^1.5` correction) is also
-   prepared at N_lo for linear-field outputs (baryon density, vbc).
+3. For baryon simulations, a k-truncated `wnoise_lo` at N_lo (with a
+   `1/ratio^1.5` normalisation correction) is separately prepared and used
+   only for computing the baryon density field (`rho`) at N_lo resolution.
+   This is a linear field independent of the LPT truncation above.
 
 **Memory:** all LPT grids live at N_hi^3, so peak memory is ~(N_hi/N_lo)^3
 times that of a native N_lo run. For ratio=2 this is 8×.

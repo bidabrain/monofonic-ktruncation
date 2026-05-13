@@ -59,9 +59,12 @@ Given GridRes=256 and GridRes_out=128 (ratio = 256/128 = 2):
      d. IFFT of tmp_lo at 128^3 gives the real-space displacement for
         the 128^3 boundary-particle lattice.
 
-  4. A k-truncated wnoise_lo at 128^3 (with the 1/ratio^1.5 correction)
-     is also prepared for linear-field computations: baryon density (rho)
-     and baryon-CDM relative velocity (vbc) corrections.
+  4. For baryon simulations, a k-truncated wnoise_lo at 128^3 (with the
+     1/ratio^1.5 correction) is separately prepared and used only for
+     computing the baryon density (rho) at N_lo resolution.  This is a
+     linear field independent of the LPT displacement truncation.
+     The baryon-CDM relative velocity (vbc) correction in the velocity
+     loop uses wnoise (N_hi) directly with the corr1 factor applied.
 
 Memory note: ALL LPT grids (phi, phi2, phi3a/b, A3, tmp) are allocated at
 ngrid (256^3).  The extra tmp_lo (128^3) is small.  Peak memory is therefore
@@ -157,10 +160,10 @@ src/ic_generator.cc
 
   3. tmp_lo allocated at ngrid_out^3 (unique_ptr, only when ngrid_out != ngrid).
 
-  4. wnoise_lo prepared at ngrid_out for linear fields (rho, vbc):
+  4. wnoise_lo prepared at ngrid_out for baryon density (rho) only:
      - FourierInterpolateCopyTo from wnoise.
      - 1/ratio^1.5 correction applied.
-     - wnoise_ptr points to wnoise_lo.
+     - wnoise_ptr points to wnoise_lo (used only for rho, not for LPT).
 
   5. phi computed from wnoise (ngrid) directly; no ngrid_out branching.
 

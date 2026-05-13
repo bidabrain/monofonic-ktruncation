@@ -25,8 +25,64 @@ Currently supported features (the list is growing, so check back):
 - Multiple pre-IC modules (various Bravais lattices, glass)
 
 - Hybrid parallelization with MPI+OpenMP/threads.
+
+- **`GridRes_out`: boundary-region particle generation for zoom-in simulations** (see below)
     
 - Requires FFTW v3, GSL (and HDF5 for output for some codes), as well as a CMake build system and a reasonably new C++17 compliant compiler.
+
+
+## GridRes_out: coarse boundary particles for zoom-in simulations
+
+The optional `GridRes_out` config parameter generates a coarse N_lo^3 particle
+set whose large-scale displacements are phase-consistent with a full N_hi^3 run
+using the same random seed. This is intended for the boundary region of zoom-in
+simulations: the zoom-in region keeps its N_hi^3 particles untouched, while the
+surrounding volume uses the N_lo^3 boundary particles produced here.
+
+### How it works
+
+Given `GridRes=256` and `GridRes_out=128` (ratio = 2):
+
+1. White noise and **all LPT potentials** (phi, phi2, phi3) are computed at the
+   full 256^3 resolution. The nonlinear 2LPT and 3LPT terms therefore include
+   high-k × high-k → low-k mode coupling that a native 128^3 run would miss.
+
+2. At output time each displacement/velocity component is processed in k-space:
+   - **Per-order normalisation corrections** rescale each LPT order to the
+     native N_lo convention before truncation:
+     - 1LPT: multiply by `1/ratio^1.5`
+     - 2LPT: multiply by `1/ratio^3`
+     - 3LPT: multiply by `1/ratio^4.5`
+   - A **Hann taper** is applied: flat for `k < 0.75·k_Ny_lo`, cosine rolloff
+     to zero at `k_Ny_lo`. This suppresses Gibbs ringing at the boundary
+     between the zoom-in and coarse regions (at the cost of slightly reduced
+     power near `k_Ny_lo` for the boundary particles).
+   - The windowed k-space field is copied into a 128^3 grid via
+     `FourierInterpolateCopyTo` and IFFTed to give real-space displacements
+     for the 128^3 boundary-particle lattice.
+
+3. A k-truncated `wnoise_lo` (with the `1/ratio^1.5` correction) is also
+   prepared at N_lo for linear-field outputs (baryon density, vbc).
+
+**Memory:** all LPT grids live at N_hi^3, so peak memory is ~(N_hi/N_lo)^3
+times that of a native N_lo run. For ratio=2 this is 8×.
+
+### Config file usage
+
+```ini
+[setup]
+GridRes     = 256    ; white noise + LPT resolution (zoom-in particles)
+GridRes_out = 128    ; boundary-particle output resolution
+BoxLength   = 100.0
+zstart      = 99.0
+```
+
+Rules:
+- `GridRes_out` must be ≤ `GridRes` and must divide `GridRes` exactly.
+- Omitting `GridRes_out` (or setting it equal to `GridRes`) gives identical
+  behaviour to the original code.
+- fNL / gNL primordial non-Gaussianity is not supported when
+  `GridRes_out != GridRes`.
 
 New modules/plugins can be easily added (see how to contribute in CONTRIBUTING.md file)
 

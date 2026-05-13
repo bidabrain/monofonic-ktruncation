@@ -518,9 +518,9 @@ private:
 public:
     // real_t boxlen, size_t ngridother
     explicit lattice_gradient( config_file& the_config, size_t ngridself=64 )
-    : boxlen_( the_config.get_value<double>("setup", "BoxLength") ), 
+    : boxlen_( the_config.get_value<double>("setup", "BoxLength") ),
       aini_ ( 1.0/(1.0+the_config.get_value<double>("setup", "zstart")) ),
-      ngmapto_( the_config.get_value<size_t>("setup", "GridRes") ), 
+      ngmapto_( the_config.get_value<size_t>("setup", "GridRes") ),
       ngrid_( ngridself ), ngrid32_( std::pow(ngrid_, 1.5) ), mapratio_(real_t(ngrid_)/real_t(ngmapto_)),
       //XmL_ ( the_config.get_value<double>("cosmology", "Omega_L") / the_config.get_value<double>("cosmology", "Omega_m") ),
       D_xx_({ngrid_, ngrid_, ngrid_}, {1.0,1.0,1.0}), D_xy_({ngrid_, ngrid_, ngrid_}, {1.0,1.0,1.0}),

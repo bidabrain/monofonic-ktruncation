@@ -103,6 +103,22 @@ int run( config_file& the_config )
     const size_t ngrid = the_config.get_value<size_t>("setup", "GridRes");
 
     //--------------------------------------------------------------------------------------------------------
+    //! output resolution (can be lower than GridRes for block-averaging downsampling of delta)
+    const size_t ngrid_out = the_config.get_value_safe<size_t>("setup", "GridRes_out", ngrid);
+    if( ngrid_out > ngrid ){
+        music::elog << "ERROR: GridRes_out cannot be larger than GridRes!" << std::endl;
+        throw std::runtime_error("GridRes_out > GridRes");
+    }
+    if( ngrid % ngrid_out != 0 ){
+        music::elog << "ERROR: GridRes must be exactly divisible by GridRes_out!" << std::endl;
+        throw std::runtime_error("GridRes not divisible by GridRes_out");
+    }
+    if( ngrid_out != ngrid ){
+        music::ilog << "GridRes_out = " << colors::CONFIG_VALUE << ngrid_out << colors::RESET
+                    << " : will downsample delta from " << ngrid << "^3 to " << ngrid_out << "^3 before LPT." << std::endl;
+    }
+
+    //--------------------------------------------------------------------------------------------------------
     //! box side length in h-1 Mpc
     const real_t boxlen = the_config.get_value<double>("setup", "BoxLength");
 
@@ -286,7 +302,7 @@ int run( config_file& the_config )
     
     wnoise.FourierTransformForward();
 
-    //... Next, declare LPT related arrays, allocated only as needed by order
+    //... Next, declare LPT related arrays at ngrid (full resolution), allocated only as needed by order
     Grid_FFT<real_t> phi({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen});
     Grid_FFT<real_t> phi2({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen}, false); // do not allocate these unless needed
     Grid_FFT<real_t> phi3a({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen}, false); //   ..
@@ -300,8 +316,16 @@ int run( config_file& the_config )
     //... array [.] access to components of A3:
     std::array<Grid_FFT<real_t> *, 3> A3({&A3x, &A3y, &A3z});
 
-    // temporary storage of additional data
+    // temporary storage of additional data (full resolution)
     Grid_FFT<real_t> tmp({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen});
+
+    // output-resolution scratch grid for k-space truncation (only allocated when ngrid_out < ngrid)
+    std::unique_ptr<Grid_FFT<real_t>> tmp_lo;
+    if( ngrid_out != ngrid ){
+        tmp_lo = std::make_unique<Grid_FFT<real_t>>(
+            std::array<size_t,3>{ngrid_out, ngrid_out, ngrid_out},
+            std::array<real_t,3>{boxlen, boxlen, boxlen});
+    }
 
     analytical::PlaneWaveState plane_wave_state;
 
@@ -391,6 +415,46 @@ int run( config_file& the_config )
     }
 
     //--------------------------------------------------------------------
+    // If GridRes_out < GridRes: prepare a k-truncated, normalisation-corrected
+    // wnoise_lo at ngrid_out for use by linear-field computations (baryon rho,
+    // vbc correction).  LPT potentials (phi, phi2, phi3) are computed at the
+    // full ngrid resolution from wnoise; their displacements are truncated to
+    // ngrid_out at output time with a per-order normalisation correction and a
+    // Hann taper (Option B / velocity-level truncation).
+    //--------------------------------------------------------------------
+    Grid_FFT<real_t>* wnoise_ptr = &wnoise;
+    std::unique_ptr<Grid_FFT<real_t>> wnoise_lo;
+
+    if( ngrid_out != ngrid )
+    {
+        if( fnl != 0 || gnl != 0 ){
+            music::elog << "ERROR: fNL/gNL PNG is not supported when GridRes_out != GridRes!" << std::endl;
+            throw std::runtime_error("fNL/gNL not supported with GridRes_out != GridRes");
+        }
+
+        const size_t ratio = ngrid / ngrid_out;
+        // wnoise was divided by volfac_hi = (L/N_hi/2pi)^1.5.
+        // For linear fields at N_lo we need volfac_lo = ratio^1.5 * volfac_hi,
+        // so multiply by 1/ratio^1.5.
+        const real_t norm_correction = real_t(1) / std::pow(real_t(ratio), real_t(1.5));
+
+        music::ilog << colors::SYM_CHECK << " " << colors::TASK_NAME
+                    << "Preparing truncated wnoise_lo (" << ngrid << "^3 -> " << ngrid_out << "^3) for linear fields"
+                    << colors::RESET << std::endl;
+
+        wnoise_lo = std::make_unique<Grid_FFT<real_t>>(
+            std::array<size_t,3>{ngrid_out, ngrid_out, ngrid_out},
+            std::array<real_t,3>{boxlen, boxlen, boxlen});
+
+        wnoise.FourierInterpolateCopyTo(*wnoise_lo);
+        wnoise_lo->apply_function_k([norm_correction](auto wlo) { return wlo * norm_correction; });
+        wnoise_lo->zero_DC_mode();
+
+        wnoise_ptr = wnoise_lo.get();
+        music::ilog << std::setw(70) << std::setfill(' ') << std::right << "done" << std::endl;
+    }
+
+    //--------------------------------------------------------------------
     // Compute the LPT terms....
     //--------------------------------------------------------------------
 
@@ -430,6 +494,8 @@ int run( config_file& the_config )
     double wtime = get_wtime();
     music::ilog << colors::SYM_CHECK << " " << colors::TASK_NAME << "Computing phi(1) term" << colors::RESET << std::setw(56) << std::setfill('.') << std::left << "" << std::endl;
 
+    // phi is always computed from wnoise at full ngrid resolution (Option B).
+    // When ngrid_out != ngrid the displacement truncation happens at output time.
     phi.FourierTransformForward(false);
 
     if (fnl != 0 || gnl != 0) {
@@ -441,7 +507,7 @@ int run( config_file& the_config )
         }, wnoise);
 
         phi.zero_DC_mode();
-        delta_power.allocate(); 
+        delta_power.allocate();
         delta_power.FourierTransformForward(false);
 
         Conv.multiply_field(phi, phi , op::assign_to(delta_power)); // phi2 = zeta^2
@@ -453,7 +519,7 @@ int run( config_file& the_config )
                 return std::pow(kmod/k0, nf)*delta_power;
             }, delta_power);
         }
- 
+
         delta_power.FourierTransformBackward();
         phi.FourierTransformBackward();
         real_t var_phi = delta_power.mean();  // = <phi^2>
@@ -471,16 +537,16 @@ int run( config_file& the_config )
 
             music::ilog << "\n" << colors::BOLD << colors::HEADER << colors::SYM_DIAMOND << " Applying PNG modifications (local-type)" << colors::RESET << std::endl;
             music::ilog << colors::SYM_CHECK << " " << colors::TASK_NAME << "Computing g_NL term" << colors::RESET << std::endl;
-            
+
             Conv.multiply_field(delta_power, phi , op::assign_to(delta_power)); // delta3 = delta^3
 
             delta_power.FourierTransformBackward();
             phi.FourierTransformBackward();
 
             phi.assign_function_of_grids_r([&](auto delta1, auto delta_power ){
-                     return norm*(delta1 - gnl*(delta_power - 3*var_phi*delta1)*9.0/25.0) ;}, phi, delta_power);  
+                     return norm*(delta1 - gnl*(delta_power - 3*var_phi*delta1)*9.0/25.0) ;}, phi, delta_power);
                       // the -9/25 factor is to match the usual gnl  in terms of phi
-                      // 9/25 gnl_zeta = gnl_phi  
+                      // 9/25 gnl_zeta = gnl_phi
         }
         delta_power.reset();
         phi.FourierTransformForward();
@@ -491,11 +557,10 @@ int run( config_file& the_config )
         }, phi);
 
     } else {
-         phi.assign_function_of_grids_kdep([&](auto k, auto wn) {
+        phi.assign_function_of_grids_kdep([&](auto k, auto wn) {
             real_t kmod = k.norm();
             ccomplex_t delta = wn * the_cosmo_calc->get_amplitude(kmod, delta_matter);
-
-            return delta / (kmod * kmod);
+            return (kmod > 0.0) ? delta / (kmod * kmod) : ccomplex_t(0.0, 0.0);
         }, wnoise);
     }
     phi.zero_DC_mode();
@@ -668,7 +733,25 @@ int run( config_file& the_config )
 
         // main loop block
         {
+            //--------------------------------------------------------------------
+            // Per-order normalization corrections for Option B velocity truncation.
+            // phi_hi(k) = ratio^1.5 * phi_lo_native(k), so 1LPT needs /ratio^1.5.
+            // phi2 ∝ phi^2 needs /ratio^3; phi3 ∝ phi^3 needs /ratio^4.5.
+            // All corrections are 1.0 when ngrid_out == ngrid.
+            //--------------------------------------------------------------------
+            const real_t displ_ratio = (ngrid_out != ngrid) ? real_t(ngrid) / real_t(ngrid_out) : real_t(1);
+            const real_t corr1 = real_t(1) / std::pow(displ_ratio, real_t(1.5)); // 1LPT
+            const real_t corr2 = real_t(1) / std::pow(displ_ratio, real_t(3.0)); // 2LPT
+            const real_t corr3 = real_t(1) / std::pow(displ_ratio, real_t(4.5)); // 3LPT
+
+            // Hann taper: flat up to k_taper, cosine rolloff to k_ny_lo, zero beyond.
+            const real_t k_ny_lo  = M_PI * real_t(ngrid_out) / boxlen;
+            const real_t k_taper  = real_t(0.75) * k_ny_lo;
+
             std::unique_ptr<particle::lattice_generator<Grid_FFT<real_t>>> particle_lattice_generator_ptr;
+
+            // select the output grid: tmp_lo (N_lo) when truncating, tmp (N_hi) otherwise
+            Grid_FFT<real_t>& out_grid = (ngrid_out != ngrid) ? *tmp_lo : tmp;
 
             // if output plugin wants particles, then we need to store them, along with their IDs
             if( the_output_plugin->write_species_as( this_species ) == output_type::particles )
@@ -680,9 +763,9 @@ int run( config_file& the_config )
                 bool secondary_lattice = (this_species == cosmo_species::baryon &&
                                         the_output_plugin->write_species_as(this_species) == output_type::particles) ? true : false;
 
-                particle_lattice_generator_ptr = 
-                std::make_unique<particle::lattice_generator<Grid_FFT<real_t>>>( lattice_type, secondary_lattice, the_output_plugin->has_64bit_reals(), the_output_plugin->has_64bit_ids(), 
-                    bDoBaryons, IDoffset, tmp, the_config );
+                particle_lattice_generator_ptr =
+                std::make_unique<particle::lattice_generator<Grid_FFT<real_t>>>( lattice_type, secondary_lattice, the_output_plugin->has_64bit_reals(), the_output_plugin->has_64bit_ids(),
+                    bDoBaryons, IDoffset, out_grid, the_config );
             }
 
             // set the perturbed particle masses if we have baryons
@@ -697,13 +780,13 @@ int run( config_file& the_config )
                 //======================================================================
                 // initialise rho
                 //======================================================================
-                Grid_FFT<real_t> rho({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen});
+                Grid_FFT<real_t> rho({ngrid_out, ngrid_out, ngrid_out}, {boxlen, boxlen, boxlen});
 
-                wnoise.FourierTransformForward();
+                wnoise_ptr->FourierTransformForward();
                 rho.FourierTransformForward(false);
                 rho.assign_function_of_grids_kdep( [&]( auto k, auto wn ){
                     return wn * the_cosmo_calc->get_amplitude_delta_bc(k.norm(),bDoLinearBCcorr);
-                }, wnoise );
+                }, *wnoise_ptr );
                 rho.zero_DC_mode();
                 rho.FourierTransformBackward();
 
@@ -724,17 +807,17 @@ int run( config_file& the_config )
                 //======================================================================
                 // use QPT to get density and velocity fields
                 //======================================================================
-                Grid_FFT<ccomplex_t> psi({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen});
-                Grid_FFT<real_t> rho({ngrid, ngrid, ngrid}, {boxlen, boxlen, boxlen});
+                Grid_FFT<ccomplex_t> psi({ngrid_out, ngrid_out, ngrid_out}, {boxlen, boxlen, boxlen});
+                Grid_FFT<real_t> rho({ngrid_out, ngrid_out, ngrid_out}, {boxlen, boxlen, boxlen});
 
                 //======================================================================
                 // initialise rho
                 //======================================================================
-                wnoise.FourierTransformForward();
+                wnoise_ptr->FourierTransformForward();
                 rho.FourierTransformForward(false);
                 rho.assign_function_of_grids_kdep( [&]( auto k, auto wn ){
                     return wn * the_cosmo_calc->get_amplitude_delta_bc(k.norm(), false);
-                }, wnoise );
+                }, *wnoise_ptr );
                 rho.zero_DC_mode();
                 rho.FourierTransformBackward();
                 
@@ -884,34 +967,43 @@ int run( config_file& the_config )
                     // cyclic rotations of indices
                     const int idimp = (idim+1)%3, idimpp = (idim+2)%3;
                     const real_t lunit = the_output_plugin->position_unit();
-                    
+
                     tmp.FourierTransformForward(false);
 
-                    // combine the various LPT potentials into one and take gradient
-                    #pragma omp parallel for 
+                    // combine the various LPT potentials into one and take gradient;
+                    // apply per-order normalization corrections for Option B truncation.
+                    #pragma omp parallel for
                     for (size_t i = 0; i < phi.size(0); ++i) {
                         for (size_t j = 0; j < phi.size(1); ++j) {
                             for (size_t k = 0; k < phi.size(2); ++k) {
                                 size_t idx = phi.get_idx(i,j,k);
-                                auto phitot = phi.kelem(idx);
+                                auto phitot = phi.kelem(idx) * corr1;
 
                                 if( LPTorder > 1 ){
-                                    phitot += phi2.kelem(idx);
+                                    phitot += phi2.kelem(idx) * corr2;
                                 }
 
                                 if( LPTorder > 2 ){
-                                    phitot += phi3a.kelem(idx);
-                                    phitot += phi3b.kelem(idx);
+                                    phitot += (phi3a.kelem(idx) + phi3b.kelem(idx)) * corr3;
                                 }
 
                                 tmp.kelem(idx) = lg.gradient(idim,tmp.get_k3(i,j,k)) * phitot;
 
                                 if( LPTorder > 2 ){
-                                    tmp.kelem(idx) += lg.gradient(idimp,tmp.get_k3(i,j,k)) * A3[idimpp]->kelem(idx) - lg.gradient(idimpp,tmp.get_k3(i,j,k)) * A3[idimp]->kelem(idx);
+                                    tmp.kelem(idx) += corr3 * (lg.gradient(idimp,tmp.get_k3(i,j,k)) * A3[idimpp]->kelem(idx) - lg.gradient(idimpp,tmp.get_k3(i,j,k)) * A3[idimp]->kelem(idx));
                                 }
 
                                 if( the_output_plugin->write_species_as( this_species ) == output_type::particles && lattice_type == particle::lattice_glass){
                                     tmp.kelem(idx) *= interp.compensation_kernel( tmp.get_k<real_t>(i,j,k) ) ;
+                                }
+
+                                // Hann taper near k_ny_lo (only when truncating)
+                                if( ngrid_out != ngrid ){
+                                    real_t kmod = tmp.get_k<real_t>(i,j,k).norm();
+                                    real_t w = (kmod <= k_taper) ? real_t(1)
+                                             : (kmod >= k_ny_lo) ? real_t(0)
+                                             : real_t(0.5) * (real_t(1) + std::cos(M_PI * (kmod - k_taper) / (k_ny_lo - k_taper)));
+                                    tmp.kelem(idx) *= w;
                                 }
 
                                 // divide by Lbox, because displacement is in box units for output plugin
@@ -920,19 +1012,25 @@ int run( config_file& the_config )
                         }
                     }
                     tmp.zero_DC_mode();
-                    tmp.FourierTransformBackward();
+
+                    // truncate to ngrid_out and IFFT there, or IFFT at ngrid directly
+                    if( ngrid_out != ngrid ){
+                        tmp.FourierInterpolateCopyTo( *tmp_lo );
+                        tmp_lo->FourierTransformBackward();
+                    } else {
+                        tmp.FourierTransformBackward();
+                    }
 
                     // if we write particle data, store particle data in particle structure
                     if( the_output_plugin->write_species_as( this_species ) == output_type::particles )
                     {
-                        particle_lattice_generator_ptr->set_positions( lattice_type, shifted_lattice, idim, lunit, the_output_plugin->has_64bit_reals(), tmp, the_config );
-                    } 
+                        particle_lattice_generator_ptr->set_positions( lattice_type, shifted_lattice, idim, lunit, the_output_plugin->has_64bit_reals(), out_grid, the_config );
+                    }
                     // otherwise write out the grid data directly to the output plugin
-                    // else if( the_output_plugin->write_species_as( cosmo_species::dm ) == output_type::field_lagrangian )
                     else if( the_output_plugin->write_species_as( this_species ) == output_type::field_lagrangian )
                     {
                         fluid_component fc = (idim==0)? fluid_component::dx : ((idim==1)? fluid_component::dy : fluid_component::dz );
-                        the_output_plugin->write_grid_data( tmp, this_species, fc );
+                        the_output_plugin->write_grid_data( out_grid, this_species, fc );
                     }
                 }
 
@@ -941,7 +1039,7 @@ int run( config_file& the_config )
                     // cyclic rotations of indices
                     int idimp = (idim+1)%3, idimpp = (idim+2)%3;
                     const real_t vunit = the_output_plugin->velocity_unit();
-                    
+
                     tmp.FourierTransformForward(false);
 
                     #pragma omp parallel for
@@ -949,27 +1047,30 @@ int run( config_file& the_config )
                         for (size_t j = 0; j < phi.size(1); ++j) {
                             for (size_t k = 0; k < phi.size(2); ++k) {
                                 size_t idx = phi.get_idx(i,j,k);
-                                
-                                auto phitot_v = vfac1 * phi.kelem(idx);
-                                
+
+                                // per-order normalization corrections (same as displacement)
+                                auto phitot_v = vfac1 * phi.kelem(idx) * corr1;
+
                                 if( LPTorder > 1 ){
-                                    phitot_v += vfac2 * phi2.kelem(idx);
+                                    phitot_v += vfac2 * phi2.kelem(idx) * corr2;
                                 }
 
                                 if( LPTorder > 2 ){
-                                    phitot_v += vfac3a * phi3a.kelem(idx) + vfac3b * phi3b.kelem(idx);
+                                    phitot_v += (vfac3a * phi3a.kelem(idx) + vfac3b * phi3b.kelem(idx)) * corr3;
                                 }
-                                
+
                                 tmp.kelem(idx) = lg.gradient(idim,tmp.get_k3(i,j,k)) * phitot_v;
-                                
+
                                 if( LPTorder > 2 ){
-                                    tmp.kelem(idx) += vfac3c * (lg.gradient(idimp,tmp.get_k3(i,j,k)) * A3[idimpp]->kelem(idx) - lg.gradient(idimpp,tmp.get_k3(i,j,k)) * A3[idimp]->kelem(idx));
+                                    tmp.kelem(idx) += corr3 * vfac3c * (lg.gradient(idimp,tmp.get_k3(i,j,k)) * A3[idimpp]->kelem(idx) - lg.gradient(idimpp,tmp.get_k3(i,j,k)) * A3[idimp]->kelem(idx));
                                 }
 
                                 // if multi-species, then add vbc component backwards
+                                // use wnoise (ngrid) here since the loop runs over ngrid indices;
+                                // corr1 accounts for the hi->lo normalization difference
                                 if( bDoBaryons & bDoLinearBCcorr ){
                                     real_t knorm = wnoise.get_k<real_t>(i,j,k).norm();
-                                    tmp.kelem(idx) -= vfac1 * C_species * the_cosmo_calc->get_amplitude_theta_bc(knorm, bDoLinearBCcorr) * wnoise.kelem(i,j,k) * lg.gradient(idim,tmp.get_k3(i,j,k)) / (knorm*knorm);
+                                    tmp.kelem(idx) -= vfac1 * corr1 * C_species * the_cosmo_calc->get_amplitude_theta_bc(knorm, bDoLinearBCcorr) * wnoise.kelem(i,j,k) * lg.gradient(idim,tmp.get_k3(i,j,k)) / (knorm*knorm);
                                 }
 
                                 // correct with interpolation kernel if we used interpolation to read out the positions (for glasses)
@@ -985,24 +1086,40 @@ int run( config_file& the_config )
                                     tmp.kelem(idx) *= std::pow(lss_aniso_alpha[idim],2.0);
                                 }
 
-                                // divide by Lbox, because displacement is in box units for output plugin
+                                // Hann taper near k_ny_lo (only when truncating)
+                                if( ngrid_out != ngrid ){
+                                    real_t kmod = tmp.get_k<real_t>(i,j,k).norm();
+                                    real_t w = (kmod <= k_taper) ? real_t(1)
+                                             : (kmod >= k_ny_lo) ? real_t(0)
+                                             : real_t(0.5) * (real_t(1) + std::cos(M_PI * (kmod - k_taper) / (k_ny_lo - k_taper)));
+                                    tmp.kelem(idx) *= w;
+                                }
+
+                                // divide by Lbox, because velocity is in box units for output plugin
                                 tmp.kelem(idx) *= vunit / boxlen;
                             }
                         }
                     }
                     tmp.zero_DC_mode();
-                    tmp.FourierTransformBackward();
+
+                    // truncate to ngrid_out and IFFT there, or IFFT at ngrid directly
+                    if( ngrid_out != ngrid ){
+                        tmp.FourierInterpolateCopyTo( *tmp_lo );
+                        tmp_lo->FourierTransformBackward();
+                    } else {
+                        tmp.FourierTransformBackward();
+                    }
 
                     // if we write particle data, store particle data in particle structure
                     if( the_output_plugin->write_species_as( this_species ) == output_type::particles )
                     {
-                        particle_lattice_generator_ptr->set_velocities( lattice_type, shifted_lattice, idim, the_output_plugin->has_64bit_reals(), tmp, the_config );
+                        particle_lattice_generator_ptr->set_velocities( lattice_type, shifted_lattice, idim, the_output_plugin->has_64bit_reals(), out_grid, the_config );
                     }
                     // otherwise write out the grid data directly to the output plugin
                     else if( the_output_plugin->write_species_as( this_species ) == output_type::field_lagrangian )
                     {
                         fluid_component fc = (idim==0)? fluid_component::vx : ((idim==1)? fluid_component::vy : fluid_component::vz );
-                        the_output_plugin->write_grid_data( tmp, this_species, fc );
+                        the_output_plugin->write_grid_data( out_grid, this_species, fc );
                     }
                 }
 

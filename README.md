@@ -26,18 +26,17 @@ Currently supported features (the list is growing, so check back):
 
 - Hybrid parallelization with MPI+OpenMP/threads.
 
-- **`GridRes_out`: boundary-region particle generation for zoom-in simulations** (see below)
+- **`GridRes_out`: phase-consistent coarse particle set at lower resolution** (see below)
     
 - Requires FFTW v3, GSL (and HDF5 for output for some codes), as well as a CMake build system and a reasonably new C++17 compliant compiler.
 
 
-## GridRes_out: coarse boundary particles for zoom-in simulations
+## GridRes_out: phase-consistent coarse particle set
 
-The optional `GridRes_out` config parameter generates a coarse N_lo^3 particle
+The optional `GridRes_out` config parameter generates a uniform N_lo^3 particle
 set whose large-scale displacements are phase-consistent with a full N_hi^3 run
-using the same random seed. This is intended for the boundary region of zoom-in
-simulations: the zoom-in region keeps its N_hi^3 particles untouched, while the
-surrounding volume uses the N_lo^3 boundary particles produced here.
+using the same random seed. Both runs cover the entire box; how to select,
+combine, or replace particles from the two outputs is left entirely to the user.
 
 ### How it works
 
@@ -54,12 +53,11 @@ Given `GridRes=256` and `GridRes_out=128` (ratio = 2):
      - 2LPT: multiply by `1/ratio^3`
      - 3LPT: multiply by `1/ratio^4.5`
    - A **Hann taper** is applied: flat for `k < 0.75·k_Ny_lo`, cosine rolloff
-     to zero at `k_Ny_lo`. This suppresses Gibbs ringing at the boundary
-     between the zoom-in and coarse regions (at the cost of slightly reduced
-     power near `k_Ny_lo` for the boundary particles).
+     to zero at `k_Ny_lo`. This smoothly suppresses power near the truncation
+     scale (at the cost of slightly reduced power near `k_Ny_lo`).
    - The windowed k-space field is copied into a 128^3 grid via
      `FourierInterpolateCopyTo` and IFFTed to give real-space displacements
-     for the 128^3 boundary-particle lattice.
+     for the 128^3 particle lattice.
 
 3. For baryon simulations, a k-truncated `wnoise_lo` at N_lo (with a
    `1/ratio^1.5` normalisation correction) is separately prepared and used
@@ -73,8 +71,8 @@ times that of a native N_lo run. For ratio=2 this is 8×.
 
 ```ini
 [setup]
-GridRes     = 256    ; white noise + LPT resolution (zoom-in particles)
-GridRes_out = 128    ; boundary-particle output resolution
+GridRes     = 256    ; white noise + LPT resolution
+GridRes_out = 128    ; output particle resolution
 BoxLength   = 100.0
 zstart      = 99.0
 ```

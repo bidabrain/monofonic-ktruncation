@@ -4,15 +4,13 @@ GridRes_out Feature
 Overview
 --------
 This modification adds a new optional config parameter `GridRes_out` to
-monofonIC (MUSIC2). It allows the initial conditions to be generated at a
-higher internal resolution for the white noise field and all LPT potentials,
-while producing output fields at a lower resolution via k-space truncation
-of the displacement/velocity fields.
+monofonIC (MUSIC2). It generates a uniform N_lo^3 particle set whose
+large-scale displacements are phase-consistent with a full N_hi^3 run
+using the same random seed.
 
-The primary use case is zoom-in simulations: the zoom-in region keeps all
-N_hi^3 particles with full-resolution displacements, while the boundary
-region uses N_lo^3 coarser particles whose displacements are the large-scale
-(k < k_Nyquist_out) part of the hi-res displacement field.
+Both runs cover the entire box. How to select, combine, or replace
+particles from the two outputs is left entirely to the user -- monofonIC
+has no concept of a zoom region or a mask.
 
 
 How It Works (Option B: velocity-level truncation)
@@ -83,9 +81,10 @@ Why velocity-level (Option B) vs delta-level (Option A) truncation
 Memory (LPT stage)       ~128^3                         ~256^3
 CPU time                 faster                          slower
 
-Option B is more physically accurate for the boundary region: the 2LPT and
-3LPT corrections at low k receive contributions from nonlinear coupling of
-high-k modes, which is real physics present in the hi-res run.
+Option B is more physically accurate for the low-k modes of the coarse
+output: the 2LPT and 3LPT corrections at low k receive contributions from
+nonlinear coupling of high-k modes, which is real physics present in the
+hi-res run but absent from a native N_lo run.
 
 
 Config File Usage

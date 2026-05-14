@@ -141,7 +141,7 @@ public:
     int do_invert = cf_.get_value<bool>("setup", "DoInversion");
     int do_baryons = cf_.get_value<bool>("setup", "DoBaryons");
     int do_baryonsVrel = cf_.get_value<bool>("setup", "DoBaryonVrel");
-    int L = cf_.get_value<int>("setup", "GridRes");
+    int L = cf_.get_value_safe<int>("setup", "GridRes_out", cf_.get_value<int>("setup", "GridRes"));
 
     HDFCreateGroup(fname_, "ICs_parameters");
     HDFWriteGroupAttribute(fname_, "ICs_parameters", "Code", std::string("MUSIC2 - monofonIC"));
